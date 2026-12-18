@@ -16,12 +16,15 @@
 static const NSInteger kELAColumns = 9;
 static const NSInteger kELARows    = 19;
 
-static const NSTimeInterval kELABaseDuration   = 0.34;
-static const NSTimeInterval kELADurationJitter = 0.12;
+// 动画时长（秒）
+static const NSTimeInterval kELABaseDuration   = 0.5;
+static const NSTimeInterval kELADurationJitter = 0.1;
 
+// 炸开的飞行距离（点）
 static const CGFloat kELAInnerTravel = 90.0;
 static const CGFloat kELAOuterTravel = 340.0;
 
+// 覆盖层 window tag
 static const NSInteger kELAOverlayTag = 0xE1A0;
 
 #pragma mark - 日志
@@ -34,7 +37,6 @@ static void ELALog(NSString *fmt, ...) {
 
     NSLog(@"[ExplodeLockAnimation] %@", msg);
 
-    // 优先级：mobile 家目录（一定可写） → /var/jb/tmp → /tmp
     static NSArray<NSString *> *paths = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -62,11 +64,15 @@ static void ELALog(NSString *fmt, ...) {
 static UIImage *ELACaptureScreen(void) {
     UIApplication *app = [UIApplication sharedApplication];
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     for (UIWindow *w in app.windows) {
         if (w.hidden || w.alpha < 0.01 || w.bounds.size.width < 1) continue;
         if (w.tag == kELAOverlayTag) continue;
         [windows addObject:w];
     }
+#pragma clang diagnostic pop
+
     if (windows.count == 0) {
         ELALog(@"capture: no candidate windows");
         return nil;
@@ -78,7 +84,11 @@ static UIImage *ELACaptureScreen(void) {
         return NSOrderedSame;
     }];
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CGRect bounds = [UIScreen mainScreen].bounds;
+#pragma clang diagnostic pop
+
     UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 2.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) { UIGraphicsEndImageContext(); return nil; }
@@ -133,6 +143,7 @@ static UIImage *ELACaptureScreen(void) {
 }
 
 - (NSTimeInterval)plannedTotalDurationValue {
+    // 最慢瓦片时长 + 收尾余量
     return kELABaseDuration + kELADurationJitter + 0.06;
 }
 
@@ -147,9 +158,15 @@ static UIImage *ELACaptureScreen(void) {
         }
     }
     if (!window) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+#pragma clang diagnostic pop
     }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     window.frame = [UIScreen mainScreen].bounds;
+#pragma clang diagnostic pop
     window.windowLevel = 1000000.0;
     window.tag = kELAOverlayTag;
     window.backgroundColor = [UIColor blackColor];
@@ -161,7 +178,6 @@ static UIImage *ELACaptureScreen(void) {
     vc.view.userInteractionEnabled = NO;
     window.rootViewController = vc;
 
-    // Rootless 环境下必须显式 makeKeyAndVisible
     [window makeKeyAndVisible];
 
     return window;
@@ -325,20 +341,25 @@ static UIImage *ELACaptureScreen(void) {
                      completion:nil];
 
     NSTimeInterval finishDelay = totalDuration + 0.06;
-    ELALog(@"playing explode: %ldx%ld tiles, %.2fs", (long)kELAColumns, (long)kELARows, finishDelay);
+    ELALog(@"playing explode: %ldx%ld tiles, %.2fs (total %.2fs)",
+           (long)kELAColumns, (long)kELARows, finishDelay, self.plannedTotalDuration);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [self.overlayWindow setHidden:YES];
-        self.overlayWindow = nil;
-        self.playing = NO;
-        if (completion) completion();
-        void (^pending)(void) = nil;
-        @synchronized (self) {
-            pending = self.pendingAction;
-            self.pendingAction = nil;
-        }
-        if (pending) pending();
+        // 再等 0.05s 让背光彻底归零，避免 overlay 消失后露出还亮着的屏幕
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self.overlayWindow setHidden:YES];
+            self.overlayWindow = nil;
+            self.playing = NO;
+            if (completion) completion();
+            void (^pending)(void) = nil;
+            @synchronized (self) {
+                pending = self.pendingAction;
+                self.pendingAction = nil;
+            }
+            if (pending) pending();
+        });
     });
 
     return YES;
@@ -374,7 +395,7 @@ static BOOL ELAIsLockScreenActive(void) {
     return NO;
 }
 
-#pragma mark 主入口
+#pragma mark 主入口：backlightFadeDuration
 
 static double ELAHookBacklightFadeDuration(id self, SEL _cmd) {
     double (*orig)(id, SEL) = (double (*)(id, SEL))gELOriginalBacklightFadeDuration;
@@ -386,8 +407,9 @@ static double ELAHookBacklightFadeDuration(id self, SEL _cmd) {
                              : [animator plannedTotalDurationValue];
 
     if (animator.playing) {
-        double need = planned + 0.15;
-        ELALog(@"backlightFadeDuration (playing): orig=%.3f -> %.3f", original, MAX(original, need));
+        double need = planned + 0.05;
+        ELALog(@"backlightFadeDuration (playing): orig=%.3f -> %.3f",
+               original, MAX(original, need));
         return MAX(original, need);
     }
 
@@ -395,78 +417,62 @@ static double ELAHookBacklightFadeDuration(id self, SEL _cmd) {
         NSTimeInterval est = [animator plannedTotalDurationValue];
         BOOL took = [animator playWithCompletion:^{ }];
         if (took) {
-            double result = est + 0.15;
-            ELALog(@"backlightFadeDuration -> explode: orig=%.3f -> %.3f", original, result);
+            double result = est + 0.05;
+            ELALog(@"backlightFadeDuration -> explode: orig=%.3f -> %.3f",
+                   original, result);
             return result;
         }
     }
     return original;
 }
 
-#pragma mark 兜底
+#pragma mark 兜底：SBBacklightController
 
-static void ELACallOriginalAnimate4(id self, SEL _cmd, float factor, double duration, long long source, id completion) {
+static void ELACallOriginalAnimate4(id self, SEL _cmd, float factor, double duration,
+                                    long long source, id completion) {
     void (*fn)(id, SEL, float, double, long long, id) =
         (void (*)(id, SEL, float, double, long long, id))gELOriginalAnimateBacklight4;
     if (fn) fn(self, _cmd, factor, duration, source, completion);
 }
 
-static void ELACallOriginalAnimate5(id self, SEL _cmd, float factor, double duration, long long source, BOOL silently, id completion) {
+static void ELACallOriginalAnimate5(id self, SEL _cmd, float factor, double duration,
+                                    long long source, BOOL silently, id completion) {
     void (*fn)(id, SEL, float, double, long long, BOOL, id) =
         (void (*)(id, SEL, float, double, long long, BOOL, id))gELOriginalAnimateBacklight5;
     if (fn) fn(self, _cmd, factor, duration, source, silently, completion);
 }
 
-static void ELAHookAnimateBacklight4(id self, SEL _cmd, float factor, double duration, long long source, id completion) {
+// 关键修复：不 enqueue、不延迟，立即执行原函数。
+// 背光渐变与爆炸动画并行，动画播完时背光也刚好归零，不会出现"亮一下"。
+static void ELAHookAnimateBacklight4(id self, SEL _cmd, float factor, double duration,
+                                     long long source, id completion) {
     ELAAnimator *animator = [ELAAnimator shared];
-    if (factor <= 0.001f && animator.playing) {
-        [animator enqueuePendingAction:^{
-            ELACallOriginalAnimate4(self, _cmd, factor, duration, source, completion);
-        }];
-        return;
+
+    if (factor <= 0.001f && !animator.playing && ELAShouldTakeOver()) {
+        [animator playWithCompletion:^{ }];
     }
-    if (factor <= 0.001f && ELAShouldTakeOver()) {
-        BOOL took = [animator playWithCompletion:^{
-            ELACallOriginalAnimate4(self, _cmd, factor, duration, source, completion);
-        }];
-        if (took) return;
-    }
+
     ELACallOriginalAnimate4(self, _cmd, factor, duration, source, completion);
 }
 
-static void ELAHookAnimateBacklight5(id self, SEL _cmd, float factor, double duration, long long source, BOOL silently, id completion) {
+static void ELAHookAnimateBacklight5(id self, SEL _cmd, float factor, double duration,
+                                     long long source, BOOL silently, id completion) {
     ELAAnimator *animator = [ELAAnimator shared];
-    if (factor <= 0.001f && animator.playing) {
-        [animator enqueuePendingAction:^{
-            ELACallOriginalAnimate5(self, _cmd, factor, duration, source, silently, completion);
-        }];
-        return;
+
+    if (factor <= 0.001f && !animator.playing && ELAShouldTakeOver()) {
+        [animator playWithCompletion:^{ }];
     }
-    if (factor <= 0.001f && ELAShouldTakeOver()) {
-        BOOL took = [animator playWithCompletion:^{
-            ELACallOriginalAnimate5(self, _cmd, factor, duration, source, silently, completion);
-        }];
-        if (took) return;
-    }
+
     ELACallOriginalAnimate5(self, _cmd, factor, duration, source, silently, completion);
 }
 
 static void ELAHookSetBacklightLevel(id self, SEL _cmd, float level) {
     ELAAnimator *animator = [ELAAnimator shared];
-    if (level <= 0.001f && animator.playing) {
-        [animator enqueuePendingAction:^{
-            void (*fn)(id, SEL, float) = (void (*)(id, SEL, float))gELOriginalSetBacklightLevel;
-            if (fn) fn(self, _cmd, level);
-        }];
-        return;
+
+    if (level <= 0.001f && !animator.playing && ELAShouldTakeOver()) {
+        [animator playWithCompletion:^{ }];
     }
-    if (level <= 0.001f && ELAShouldTakeOver()) {
-        BOOL took = [animator playWithCompletion:^{
-            void (*fn)(id, SEL, float) = (void (*)(id, SEL, float))gELOriginalSetBacklightLevel;
-            if (fn) fn(self, _cmd, level);
-        }];
-        if (took) return;
-    }
+
     void (*fn)(id, SEL, float) = (void (*)(id, SEL, float))gELOriginalSetBacklightLevel;
     if (fn) fn(self, _cmd, level);
 }
@@ -577,7 +583,6 @@ static void ELAInstallHooks(void) {
 __attribute__((constructor))
 static void ELAInitialize(void) {
     @autoreleasepool {
-        // 最早的探针：确认 constructor 是否被调用
         ELALog(@"=== constructor fired === bundle=%@",
                [NSBundle mainBundle].bundleIdentifier);
 
