@@ -13,16 +13,17 @@
 
 #pragma mark - 可调参数
 
-static const NSInteger kELAColumns = 9;
-static const NSInteger kELARows    = 19;
+// 瓦片数量：7x14 = 98 块（原 9x19 = 171 块），layer 创建更快
+static const NSInteger kELAColumns = 7;
+static const NSInteger kELARows    = 14;
 
-// 动画时长（秒）—— 0.8 → 0.6
-static const NSTimeInterval kELABaseDuration   = 0.6;
-static const NSTimeInterval kELADurationJitter = 0.1;
+// 动画时长（秒）
+static const NSTimeInterval kELABaseDuration   = 0.55;
+static const NSTimeInterval kELADurationJitter = 0.08;
 
-// 背光时长下限（秒）—— 关键参数：
-// 太小（0.35）动画被截断；太大（1.0+）声音延迟+闪一下；0.5 是平衡点
-static const double kELABacklightFloor = 0.5;
+// 背光时长下限（秒）
+// 0.42 比原始 0.35 多 70ms（用户感知延迟），动画时长 0.55 秒，用户可见 0.42 秒
+static const double kELABacklightFloor = 0.42;
 
 // 炸开的飞行距离（点）
 static const CGFloat kELAInnerTravel = 90.0;
@@ -85,7 +86,8 @@ static UIImage *ELACaptureScreen(void) {
     }];
 
     CGRect bounds = [UIScreen mainScreen].bounds;
-    UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 2.0);
+    // 1.5x 分辨率：视觉上够清晰，截图比 2x 快 ~40%
+    UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 1.5);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) { UIGraphicsEndImageContext(); return nil; }
 
@@ -222,7 +224,7 @@ static UIImage *ELACaptureScreen(void) {
     CGImageRef full = snapshot.CGImage;
     const CGFloat W = bounds.size.width;
     const CGFloat H = bounds.size.height;
-    const CGFloat scale = snapshot.scale > 0 ? snapshot.scale : [UIScreen mainScreen].scale;
+    const CGFloat scale = snapshot.scale > 0 ? snapshot.scale : 1.5;
     const CGFloat tileW = W / (CGFloat)kELAColumns;
     const CGFloat tileH = H / (CGFloat)kELARows;
     const CGPoint center = CGPointMake(W * 0.5, H * 0.5);
@@ -290,11 +292,15 @@ static UIImage *ELACaptureScreen(void) {
             scaleAnim.fromValue = @1.0;
             scaleAnim.toValue   = @(shrink);
 
+            // 关键修改：fade 更早开始、时长更长、用 ease-in-out 让视觉更慢更自然
+            // 原来：beginTime=55%, duration=45%, timing=linear（中间骤降）
+            // 现在：beginTime=35%, duration=65%, timing=ease-in-out（缓入缓出）
             CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
             fade.fromValue = @1.0;
             fade.toValue   = @0.0;
-            fade.beginTime = duration * 0.55;
-            fade.duration  = duration * 0.45;
+            fade.beginTime = duration * 0.35;
+            fade.duration  = duration * 0.65;
+            fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInOut];
 
             CAAnimationGroup *group = [CAAnimationGroup animation];
             group.animations = @[ move, rotate, scaleAnim, fade ];
@@ -325,8 +331,6 @@ static UIImage *ELACaptureScreen(void) {
     NSTimeInterval finishDelay = totalDuration + 0.06;
     ELALog(@"playing explode: %ldx%ld tiles, %.2fs", (long)kELAColumns, (long)kELARows, finishDelay);
 
-    // 背光在 kELABacklightFloor 秒归零，overlay 在 finishDelay 秒隐藏
-    // 两者错开 0.1-0.25 秒，屏幕物理黑透后 overlay 才隐藏 → 无闪
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self.overlayWindow setHidden:YES];
@@ -376,9 +380,6 @@ static BOOL ELAIsLockScreenActive(void) {
 
 #pragma mark 主入口：backlightFadeDuration
 
-// 关键修改：
-// 之前返回 planned + 0.05 ≈ 1.06 秒 → 声音延迟 0.71 秒 + 背光归零与 overlay 隐藏同时 → 闪一下
-// 现在返回 MAX(original, 0.5) ≈ 0.5 秒 → 声音延迟 0.15 秒 + 背光先归零，overlay 后隐藏 → 无闪
 static double ELAHookBacklightFadeDuration(id self, SEL _cmd) {
     double (*orig)(id, SEL) = (double (*)(id, SEL))gELOriginalBacklightFadeDuration;
     double original = orig ? orig(self, _cmd) : 0.35;
@@ -386,7 +387,6 @@ static double ELAHookBacklightFadeDuration(id self, SEL _cmd) {
     ELAAnimator *animator = [ELAAnimator shared];
 
     if (animator.playing) {
-        // 动画正在播，背光时长用 floor 值
         double result = MAX(original, kELABacklightFloor);
         ELALog(@"backlightFadeDuration (playing): orig=%.3f -> %.3f", original, result);
         return result;
