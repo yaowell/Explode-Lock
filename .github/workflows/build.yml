@@ -5,61 +5,41 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
-env:
-  THEOS_PACKAGE_SCHEME: rootless
-
 jobs:
   build:
     runs-on: macos-latest
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Install build tools
+      - name: Install Dependencies
         run: |
           brew install ldid dpkg xz
 
-      - name: Setup Theos
+      - name: Clone Roothide Theos and SDKs
         run: |
-          set -e
-          THEOS="$HOME/theos"
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-          echo "$THEOS/bin" >> $GITHUB_PATH
+          git clone --recursive https://github.com/roothide/theos.git $HOME/theos
+          rm -rf $HOME/theos/sdks
+          git clone --depth=1 https://github.com/theos/sdks.git $HOME/theos/sdks
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          echo "$HOME/theos/bin" >> $GITHUB_PATH
 
-          git clone --recursive https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks"
-
-          # theos/sdks 仓库包含所有可用 SDK；只复制我们需要的 16.5
-          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
-          cp -R /tmp/sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
-
-          ls -la "$THEOS/sdks/"
-          ls -la "$THEOS/sdks/iPhoneOS16.5.sdk/" | head
-
-      - name: Build rootless deb
-        env:
-          THEOS_PACKAGE_SCHEME: rootless
+      - name: Build Roothide Package (隐根)
         run: |
-          set -e
-          make clean || true
-          # 强制以 rootless 方案打包，避免 Makefile 默认值或 THEOS_PACKAGE_SCHEMES 产生多余包
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          make clean package \
+            THEOS_PACKAGE_SCHEME=roothide \
+            SYSROOT=$HOME/theos/sdks/iPhoneOS16.5.sdk \
+            FINALPACKAGE=1
 
           echo "=== built packages ==="
           ls -la packages/ || true
 
-          # 只保留 rootless 包（iphoneos-arm64 后缀），其余删除
-          find packages -maxdepth 1 -name '*.deb' \
-            ! -name '*iphoneos-arm64*.deb' -delete || true
-
-          echo "=== kept packages (rootless only) ==="
-          ls -la packages/ || true
-
-      - name: Upload artifact
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ExplodeLockAnimation-deb
-          # 只上传 rootless 包
-          path: packages/*iphoneos-arm64*.deb
+          path: packages/*.deb
           if-no-files-found: error
