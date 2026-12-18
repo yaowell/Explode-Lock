@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+env:
+  THEOS_PACKAGE_SCHEME: rootless
+
 jobs:
   build:
     runs-on: macos-latest
@@ -34,17 +37,29 @@ jobs:
           ls -la "$THEOS/sdks/"
           ls -la "$THEOS/sdks/iPhoneOS16.5.sdk/" | head
 
-      - name: Build deb
+      - name: Build rootless deb
         env:
           THEOS_PACKAGE_SCHEME: rootless
         run: |
           set -e
           make clean || true
-          make package FINALPACKAGE=1
+          # 强制以 rootless 方案打包，避免 Makefile 默认值或 THEOS_PACKAGE_SCHEMES 产生多余包
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+          echo "=== built packages ==="
+          ls -la packages/ || true
+
+          # 只保留 rootless 包（iphoneos-arm64 后缀），其余删除
+          find packages -maxdepth 1 -name '*.deb' \
+            ! -name '*iphoneos-arm64*.deb' -delete || true
+
+          echo "=== kept packages (rootless only) ==="
+          ls -la packages/ || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ExplodeLockAnimation-deb
-          path: packages/*.deb
+          # 只上传 rootless 包
+          path: packages/*iphoneos-arm64*.deb
           if-no-files-found: error
