@@ -16,9 +16,13 @@
 static const NSInteger kELAColumns = 9;
 static const NSInteger kELARows    = 19;
 
-// 动画时长（秒）—— 只改这两行，其他回退到 0.0.2
-static const NSTimeInterval kELABaseDuration   = 0.8;
-static const NSTimeInterval kELADurationJitter = 0.15;
+// 动画时长（秒）—— 0.8 → 0.6
+static const NSTimeInterval kELABaseDuration   = 0.6;
+static const NSTimeInterval kELADurationJitter = 0.1;
+
+// 背光时长下限（秒）—— 关键参数：
+// 太小（0.35）动画被截断；太大（1.0+）声音延迟+闪一下；0.5 是平衡点
+static const double kELABacklightFloor = 0.5;
 
 // 炸开的飞行距离（点）
 static const CGFloat kELAInnerTravel = 90.0;
@@ -59,7 +63,7 @@ static void ELALog(NSString *fmt, ...) {
     }
 }
 
-#pragma mark - 快照（回到 0.0.2 的 2x + 全窗口 drawViewHierarchy）
+#pragma mark - 快照
 
 static UIImage *ELACaptureScreen(void) {
     UIApplication *app = [UIApplication sharedApplication];
@@ -88,7 +92,6 @@ static UIImage *ELACaptureScreen(void) {
     CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
     CGContextFillRect(ctx, bounds);
 
-    // 关键：所有窗口都用 drawViewHierarchy（Metal 壁纸只有这条路能捕获）
     for (UIWindow *w in windows) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, w.frame.origin.x, w.frame.origin.y);
@@ -118,9 +121,7 @@ static UIImage *ELACaptureScreen(void) {
 @property (nonatomic, strong) UIWindow *overlayWindow;
 @property (nonatomic, copy) void (^pendingAction)(void);
 @property (atomic, assign) CFAbsoluteTime suppressUntil;
-@property (atomic, assign) NSTimeInterval plannedTotalDuration;
 + (instancetype)shared;
-- (NSTimeInterval)plannedTotalDurationValue;
 - (BOOL)playWithCompletion:(void (^)(void))completion;
 @end
 
@@ -135,11 +136,6 @@ static UIImage *ELACaptureScreen(void) {
     return shared;
 }
 
-- (NSTimeInterval)plannedTotalDurationValue {
-    return kELABaseDuration + kELADurationJitter + 0.06;
-}
-
-// 回到 0.0.2：每次新建 window（不预创建、不跨调用复用）
 - (UIWindow *)makeOverlayWindow {
     UIWindow *window = nil;
     if (@available(iOS 13.0, *)) {
@@ -203,7 +199,6 @@ static UIImage *ELACaptureScreen(void) {
 
 - (BOOL)playInternalWithCompletion:(void (^)(void))completion {
     self.suppressUntil = CFAbsoluteTimeGetCurrent() + 3.0;
-    self.plannedTotalDuration = [self plannedTotalDurationValue];
 
     UIImage *snapshot = ELACaptureScreen();
     if (!snapshot || !snapshot.CGImage) {
@@ -328,10 +323,10 @@ static UIImage *ELACaptureScreen(void) {
                      completion:nil];
 
     NSTimeInterval finishDelay = totalDuration + 0.06;
-    ELALog(@"playing explode: %ldx%ld tiles, %.2fs (planned %.2fs)",
-           (long)kELAColumns, (long)kELARows, finishDelay, self.plannedTotalDuration);
+    ELALog(@"playing explode: %ldx%ld tiles, %.2fs", (long)kELAColumns, (long)kELARows, finishDelay);
 
-    // 回到 0.0.2 的清理：只做 hidden = YES（不碰 rootViewController、不归还 keyWindow）
+    // 背光在 kELABacklightFloor 秒归零，overlay 在 finishDelay 秒隐藏
+    // 两者错开 0.1-0.25 秒，屏幕物理黑透后 overlay 才隐藏 → 无闪
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self.overlayWindow setHidden:YES];
@@ -381,29 +376,27 @@ static BOOL ELAIsLockScreenActive(void) {
 
 #pragma mark 主入口：backlightFadeDuration
 
+// 关键修改：
+// 之前返回 planned + 0.05 ≈ 1.06 秒 → 声音延迟 0.71 秒 + 背光归零与 overlay 隐藏同时 → 闪一下
+// 现在返回 MAX(original, 0.5) ≈ 0.5 秒 → 声音延迟 0.15 秒 + 背光先归零，overlay 后隐藏 → 无闪
 static double ELAHookBacklightFadeDuration(id self, SEL _cmd) {
     double (*orig)(id, SEL) = (double (*)(id, SEL))gELOriginalBacklightFadeDuration;
     double original = orig ? orig(self, _cmd) : 0.35;
 
     ELAAnimator *animator = [ELAAnimator shared];
-    NSTimeInterval planned = animator.plannedTotalDuration > 0
-                             ? animator.plannedTotalDuration
-                             : [animator plannedTotalDurationValue];
 
     if (animator.playing) {
-        double need = planned + 0.05;
-        ELALog(@"backlightFadeDuration (playing): orig=%.3f -> %.3f",
-               original, MAX(original, need));
-        return MAX(original, need);
+        // 动画正在播，背光时长用 floor 值
+        double result = MAX(original, kELABacklightFloor);
+        ELALog(@"backlightFadeDuration (playing): orig=%.3f -> %.3f", original, result);
+        return result;
     }
 
     if (ELAShouldTakeOver()) {
-        NSTimeInterval est = [animator plannedTotalDurationValue];
         BOOL took = [animator playWithCompletion:^{ }];
         if (took) {
-            double result = est + 0.05;
-            ELALog(@"backlightFadeDuration -> explode: orig=%.3f -> %.3f",
-                   original, result);
+            double result = MAX(original, kELABacklightFloor);
+            ELALog(@"backlightFadeDuration -> explode: orig=%.3f -> %.3f", original, result);
             return result;
         }
     }
