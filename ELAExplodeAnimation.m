@@ -16,7 +16,7 @@
 static const NSInteger kELAColumns = 9;
 static const NSInteger kELARows    = 19;
 
-// 动画时长（秒）
+// 动画时长（秒）—— 只改这两行，其他回退到 0.0.2
 static const NSTimeInterval kELABaseDuration   = 0.8;
 static const NSTimeInterval kELADurationJitter = 0.15;
 
@@ -59,20 +59,16 @@ static void ELALog(NSString *fmt, ...) {
     }
 }
 
-#pragma mark - 快照
+#pragma mark - 快照（回到 0.0.2 的 2x + 全窗口 drawViewHierarchy）
 
 static UIImage *ELACaptureScreen(void) {
     UIApplication *app = [UIApplication sharedApplication];
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     for (UIWindow *w in app.windows) {
         if (w.hidden || w.alpha < 0.01 || w.bounds.size.width < 1) continue;
         if (w.tag == kELAOverlayTag) continue;
         [windows addObject:w];
     }
-#pragma clang diagnostic pop
-
     if (windows.count == 0) {
         ELALog(@"capture: no candidate windows");
         return nil;
@@ -84,42 +80,28 @@ static UIImage *ELACaptureScreen(void) {
         return NSOrderedSame;
     }];
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CGRect bounds = [UIScreen mainScreen].bounds;
-#pragma clang diagnostic pop
-
-    // 1.5x 分辨率：视觉上足够清晰，截图速度比 2x 快约 40%
-    UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 1.5);
+    UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 2.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) { UIGraphicsEndImageContext(); return nil; }
 
     CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
     CGContextFillRect(ctx, bounds);
 
-    // 只有最上层 window 走 drawViewHierarchy（保证壁纸清晰）
-    // 其余 window 用 renderInContext（快 5-10 倍）
-    UIWindow *mainWindow = windows.lastObject;
-
+    // 关键：所有窗口都用 drawViewHierarchy（Metal 壁纸只有这条路能捕获）
     for (UIWindow *w in windows) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, w.frame.origin.x, w.frame.origin.y);
-
-        if (w == mainWindow) {
-            BOOL drawn = NO;
-            @try {
-                drawn = [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:NO];
-            } @catch (NSException *e) {
-                ELALog(@"capture: drawViewHierarchy exception: %@", e);
-                drawn = NO;
-            }
-            if (!drawn) {
-                @try { [w.layer renderInContext:ctx]; }
-                @catch (NSException *e) { ELALog(@"capture: renderInContext exception: %@", e); }
-            }
-        } else {
+        BOOL drawn = NO;
+        @try {
+            drawn = [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:NO];
+        } @catch (NSException *e) {
+            ELALog(@"capture: drawViewHierarchy exception: %@", e);
+            drawn = NO;
+        }
+        if (!drawn) {
             @try { [w.layer renderInContext:ctx]; }
-            @catch (NSException *e) { }
+            @catch (NSException *e) { ELALog(@"capture: renderInContext exception: %@", e); }
         }
         CGContextRestoreGState(ctx);
     }
@@ -157,9 +139,7 @@ static UIImage *ELACaptureScreen(void) {
     return kELABaseDuration + kELADurationJitter + 0.06;
 }
 
-// 关键修复：恢复为每次新建 window，不要预创建复用。
-// 预创建的 hidden window 在息屏流程中无法通过 makeKeyAndVisible 显示，
-// 导致动画挂到亮屏时才播放。
+// 回到 0.0.2：每次新建 window（不预创建、不跨调用复用）
 - (UIWindow *)makeOverlayWindow {
     UIWindow *window = nil;
     if (@available(iOS 13.0, *)) {
@@ -171,15 +151,9 @@ static UIImage *ELACaptureScreen(void) {
         }
     }
     if (!window) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-#pragma clang diagnostic pop
     }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     window.frame = [UIScreen mainScreen].bounds;
-#pragma clang diagnostic pop
     window.windowLevel = 1000000.0;
     window.tag = kELAOverlayTag;
     window.backgroundColor = [UIColor blackColor];
@@ -227,43 +201,6 @@ static UIImage *ELACaptureScreen(void) {
     return [self playInternalWithCompletion:completion];
 }
 
-// 彻底清理 overlay：释放 rootViewController 及其所有 tile layer
-- (void)cleanupAndFinish:(void (^)(void))completion {
-    UIWindow *w = self.overlayWindow;
-    self.overlayWindow = nil;
-
-    if (w) {
-        // 清空 rootViewController，会一起释放 stage、171 个 tile layer
-        // 以及所有 CAAnimation，避免亮屏时系统重绘残留粒子
-        w.rootViewController = nil;
-        w.hidden = YES;
-
-        // 归还 key window
-        if (w.isKeyWindow) {
-            UIApplication *app = [UIApplication sharedApplication];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            for (UIWindow *other in app.windows) {
-                if (other != w && !other.hidden && other.alpha > 0.01) {
-                    [other makeKeyWindow];
-                    break;
-                }
-            }
-#pragma clang diagnostic pop
-        }
-    }
-
-    self.playing = NO;
-    if (completion) completion();
-
-    void (^pending)(void) = nil;
-    @synchronized (self) {
-        pending = self.pendingAction;
-        self.pendingAction = nil;
-    }
-    if (pending) pending();
-}
-
 - (BOOL)playInternalWithCompletion:(void (^)(void))completion {
     self.suppressUntil = CFAbsoluteTimeGetCurrent() + 3.0;
     self.plannedTotalDuration = [self plannedTotalDurationValue];
@@ -290,7 +227,7 @@ static UIImage *ELACaptureScreen(void) {
     CGImageRef full = snapshot.CGImage;
     const CGFloat W = bounds.size.width;
     const CGFloat H = bounds.size.height;
-    const CGFloat scale = snapshot.scale > 0 ? snapshot.scale : 1.5;
+    const CGFloat scale = snapshot.scale > 0 ? snapshot.scale : [UIScreen mainScreen].scale;
     const CGFloat tileW = W / (CGFloat)kELAColumns;
     const CGFloat tileH = H / (CGFloat)kELARows;
     const CGPoint center = CGPointMake(W * 0.5, H * 0.5);
@@ -394,12 +331,19 @@ static UIImage *ELACaptureScreen(void) {
     ELALog(@"playing explode: %ldx%ld tiles, %.2fs (planned %.2fs)",
            (long)kELAColumns, (long)kELARows, finishDelay, self.plannedTotalDuration);
 
+    // 回到 0.0.2 的清理：只做 hidden = YES（不碰 rootViewController、不归还 keyWindow）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [self cleanupAndFinish:completion];
-        });
+        [self.overlayWindow setHidden:YES];
+        self.overlayWindow = nil;
+        self.playing = NO;
+        if (completion) completion();
+        void (^pending)(void) = nil;
+        @synchronized (self) {
+            pending = self.pendingAction;
+            self.pendingAction = nil;
+        }
+        if (pending) pending();
     });
 
     return YES;
@@ -626,7 +570,6 @@ static void ELAInitialize(void) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             ELAInstallHooks();
-            // 不再预创建 overlay window
         });
     }
 }
