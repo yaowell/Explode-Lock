@@ -2,14 +2,17 @@
 //  ELAExplodeAnimation.m
 //  ExplodeLockAnimation
 //
-//  架构：拦截 _performSleep（电源键）和 idleTimerDidExpire:（自动锁屏），
-//  不调原实现 → 屏幕保持全亮 → 在亮屏上播动画 → 动画结束才调原实现真正关屏。
+//  架构（参考 ShatterLock 逆向）：
+//  拦截 _performSleep / idleTimerDidExpire:，不立即调原实现，
+//  先提前播锁屏音，12ms 后在仍亮着的屏幕上播放爆炸动画，
+//  动画结束后再放行原实现，由系统完成真正关屏。
 //
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <malloc/malloc.h>
 #import <math.h>
 #import <stdarg.h>
 #import <stdio.h>
@@ -27,9 +30,9 @@ static const CGFloat kELAOuterTravel = 340.0;
 
 static const NSInteger kELAOverlayTag = 0xE1A0;
 
-// 关键参数（来自 ShatterLock）
-static const NSTimeInterval kELAStartDelay = 0.012;  // 12ms：给系统按钮处理这一拍收尾
-static const NSTimeInterval kELAWatchdog   = 3.0;    // 卡死保护
+// 关键时序参数
+static const NSTimeInterval kELAStartDelay = 0.012;  // 12ms：让系统按钮这一拍收尾
+static const NSTimeInterval kELAWatchdog   = 3.0;    // 防卡死兜底
 
 #pragma mark - 日志
 
@@ -63,28 +66,53 @@ static void ELALog(NSString *fmt, ...) {
     }
 }
 
+static void ELARelieveMemory(void) {
+    malloc_zone_pressure_relief(malloc_default_zone(), 0);
+}
+
 #pragma mark - 快照
 
 static UIImage *ELACaptureScreen(void) {
     UIApplication *app = [UIApplication sharedApplication];
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    for (UIWindow *w in app.windows) {
-        if (w.hidden || w.alpha < 0.01 || w.bounds.size.width < 1) continue;
-        if (w.tag == kELAOverlayTag) continue;
-        [windows addObject:w];
+
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            [windows addObjectsFromArray:ws.windows];
+        }
     }
     if (windows.count == 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [windows addObjectsFromArray:app.windows];
+#pragma clang diagnostic pop
+    }
+
+    NSMutableArray<UIWindow *> *valid = [NSMutableArray array];
+    for (UIWindow *w in windows) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        if (w.tag == kELAOverlayTag) continue;
+        if (w.bounds.size.width < 10 || w.bounds.size.height < 10) continue;
+        [valid addObject:w];
+    }
+    if (valid.count == 0) {
         ELALog(@"capture: no candidate windows");
         return nil;
     }
 
-    [windows sortUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
+    [valid sortUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
         if (a.windowLevel < b.windowLevel) return NSOrderedAscending;
         if (a.windowLevel > b.windowLevel) return NSOrderedDescending;
         return NSOrderedSame;
     }];
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     CGRect bounds = [UIScreen mainScreen].bounds;
+#pragma clang diagnostic pop
+
     UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 1.5);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) { UIGraphicsEndImageContext(); return nil; }
@@ -92,9 +120,10 @@ static UIImage *ELACaptureScreen(void) {
     CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
     CGContextFillRect(ctx, bounds);
 
-    for (UIWindow *w in windows) {
+    for (UIWindow *w in valid) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx, w.frame.origin.x, w.frame.origin.y);
+
         BOOL drawn = NO;
         @try {
             drawn = [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:NO];
@@ -145,58 +174,64 @@ static UIImage *ELACaptureScreen(void) {
         }
     }
     if (!window) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+#pragma clang diagnostic pop
     }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     window.frame = [UIScreen mainScreen].bounds;
-    window.windowLevel = 10000000.0;   // 与 ShatterLock 一致
+#pragma clang diagnostic pop
+    window.windowLevel = 10000000.0;
     window.tag = kELAOverlayTag;
     window.backgroundColor = [UIColor blackColor];
     window.opaque = YES;
     window.userInteractionEnabled = NO;
-    window.hidden = NO;
+    window.hidden = YES;
 
     UIViewController *vc = [[UIViewController alloc] init];
     vc.view.backgroundColor = [UIColor blackColor];
     vc.view.userInteractionEnabled = NO;
     window.rootViewController = vc;
 
-    [window makeKeyAndVisible];
-
     return window;
 }
 
 - (BOOL)playWithCompletion:(void (^)(void))completion {
     @synchronized (self) {
-        if (self.playing) {
-            if (completion) completion();
-            return NO;
-        }
+        if (self.playing) return NO;
         self.playing = YES;
     }
+
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self playInternalWithCompletion:completion];
+            if (![self playInternalWithCompletion:completion]) {
+                self.playing = NO;
+                if (completion) completion();
+            }
         });
         return YES;
     }
-    [self playInternalWithCompletion:completion];
-    return YES;
+
+    BOOL ok = [self playInternalWithCompletion:completion];
+    if (!ok) {
+        self.playing = NO;
+    }
+    return ok;
 }
 
-- (void)playInternalWithCompletion:(void (^)(void))completion {
-    // 播放前后各还一次内存（来自 ShatterLock）
-    malloc_zone_pressure_relief(NULL, 0);
+- (BOOL)playInternalWithCompletion:(void (^)(void))completion {
+    ELARelieveMemory();
 
     UIImage *snapshot = ELACaptureScreen();
     if (!snapshot || !snapshot.CGImage) {
-        ELALog(@"snapshot failed, fallback");
-        self.playing = NO;
-        if (completion) completion();
-        return;
+        ELALog(@"snapshot failed");
+        return NO;
     }
 
     UIWindow *window = [self makeOverlayWindow];
-    if (!window) { self.playing = NO; if (completion) completion(); return; }
+    if (!window) return NO;
     self.overlayWindow = window;
 
     UIView *root = window.rootViewController.view;
@@ -205,6 +240,7 @@ static UIImage *ELACaptureScreen(void) {
     UIView *stage = [[UIView alloc] initWithFrame:bounds];
     stage.backgroundColor = [UIColor blackColor];
     stage.userInteractionEnabled = NO;
+    stage.clipsToBounds = YES;
     [root addSubview:stage];
 
     CGImageRef full = snapshot.CGImage;
@@ -219,36 +255,31 @@ static UIImage *ELACaptureScreen(void) {
     CFTimeInterval t0 = CACurrentMediaTime();
     __block NSTimeInterval totalDuration = kELABaseDuration;
 
-    // 关键：一次 CATransaction 提交所有图层（来自 ShatterLock）
+    NSMutableArray<CALayer *> *layers = [NSMutableArray array];
+    NSMutableArray<NSValue *> *starts = [NSMutableArray array];
+    NSMutableArray<NSValue *> *ends   = [NSMutableArray array];
+    NSMutableArray<NSValue *> *transforms = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *durations = [NSMutableArray array];
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
-    NSMutableArray<CALayer *> *layers = [NSMutableArray array];
-    NSMutableArray<NSValue *> *starts  = [NSMutableArray array];
-    NSMutableArray<NSValue *> *ends    = [NSMutableArray array];
-    NSMutableArray<NSNumber *> *angles = [NSMutableArray array];
-    NSMutableArray<NSNumber *> *shrinks = [NSMutableArray array];
-    NSMutableArray<NSNumber *> *durations = [NSMutableArray array];
-
     for (NSInteger row = 0; row < kELARows; row++) {
         for (NSInteger col = 0; col < kELAColumns; col++) {
-            CGRect pixelRect = CGRectMake(col * tileW * scale,
-                                          row * tileH * scale,
-                                          ceil(tileW * scale) + 1,
-                                          ceil(tileH * scale) + 1);
-            CGImageRef tile = CGImageCreateWithImageInRect(full, pixelRect);
-            if (!tile) continue;
-
             CALayer *layer = [CALayer layer];
             layer.frame = CGRectMake(col * tileW, row * tileH, tileW + 0.6, tileH + 0.6);
-            layer.contents = (__bridge id)tile;
+            // 单张原图 + 归一化 contentsRect，比逐块裁剪快很多
+            layer.contents = (__bridge id)full;
             layer.contentsScale = scale;
             layer.contentsGravity = kCAGravityResize;
-            layer.magnificationFilter = scale >= 2 ? kCAFilterLinear : kCAFilterNearest;
+            layer.contentsRect = CGRectMake((CGFloat)col / kELAColumns,
+                                            (CGFloat)row / kELARows,
+                                            1.0 / kELAColumns,
+                                            1.0 / kELARows);
+            layer.magnificationFilter = scale >= 2.0 ? kCAFilterLinear : kCAFilterNearest;
             layer.masksToBounds = YES;
             layer.allowsEdgeAntialiasing = YES;
             [stage.layer addSublayer:layer];
-            CGImageRelease(tile);
 
             CGPoint pos = layer.position;
             CGFloat dx = pos.x - center.x;
@@ -279,23 +310,25 @@ static UIImage *ELACaptureScreen(void) {
             CGFloat angle = ((CGFloat)arc4random_uniform(1000) / 1000.0 - 0.5) * 0.9;
             CGFloat shrink = 0.72 + (CGFloat)arc4random_uniform(1000) / 1000.0 * 0.28;
 
+            CATransform3D endT = CATransform3DConcat(
+                CATransform3DMakeRotation(angle, 0, 0, 1),
+                CATransform3DMakeScale(shrink, shrink, 1)
+            );
+
             [layers addObject:layer];
             [starts addObject:[NSValue valueWithCGPoint:pos]];
             [ends addObject:[NSValue valueWithCGPoint:to]];
-            [angles addObject:@(angle)];
-            [shrinks addObject:@(shrink)];
+            [transforms addObject:[NSValue valueWithCATransform3D:endT]];
             [durations addObject:@(dur)];
         }
     }
     [CATransaction commit];
 
-    // 统一 beginTime，所有瓦片同步起飞（来自 ShatterLock）
     for (NSUInteger i = 0; i < layers.count; i++) {
         CALayer *layer = layers[i];
         CGPoint pos = [starts[i] CGPointValue];
         CGPoint to  = [ends[i] CGPointValue];
-        CGFloat angle = [angles[i] doubleValue];
-        CGFloat shrink = [shrinks[i] doubleValue];
+        CATransform3D endT = [transforms[i] CATransform3DValue];
         NSTimeInterval dur = [durations[i] doubleValue];
 
         CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"];
@@ -303,16 +336,14 @@ static UIImage *ELACaptureScreen(void) {
         move.toValue   = [NSValue valueWithCGPoint:to];
         move.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.18 :0.62 :0.28 :1.0];
 
-        CABasicAnimation *rot = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
-        rot.fromValue = @0.0;
-        rot.toValue = @(angle);
-
-        CABasicAnimation *scaleAnim = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-        scaleAnim.fromValue = @1.0;
-        scaleAnim.toValue = @(shrink);
+        // 合并旋转与缩放到单个 transform，避免两个虚拟 keyPath 冲突
+        CABasicAnimation *transform = [CABasicAnimation animationWithKeyPath:@"transform"];
+        transform.fromValue = [NSValue valueWithCATransform3D:CATransform3DIdentity];
+        transform.toValue   = [NSValue valueWithCATransform3D:endT];
+        transform.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
 
         CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-        fade.values = @[@1.0, @1.0, @0.0];
+        fade.values   = @[@1.0, @1.0, @0.0];
         fade.keyTimes = @[@0.0, @0.55, @1.0];
         fade.timingFunctions = @[
             [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
@@ -320,43 +351,46 @@ static UIImage *ELACaptureScreen(void) {
         ];
 
         CAAnimationGroup *group = [CAAnimationGroup animation];
-        group.animations = @[ move, rot, scaleAnim, fade ];
+        group.animations = @[ move, transform, fade ];
         group.duration = dur;
-        group.beginTime = t0;                       // 统一时间原点
-        group.fillMode = kCAFillModeBackwards;      // 起始态先占位
+        group.beginTime = t0;
+        group.fillMode = kCAFillModeBackwards;
         group.removedOnCompletion = NO;
         group.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
         [layer addAnimation:group forKey:@"explode"];
 
         layer.position = to;
-        layer.transform = CATransform3DConcat(
-            CATransform3DMakeRotation(angle, 0, 0, 1),
-            CATransform3DMakeScale(shrink, shrink, 1)
-        );
+        layer.transform = endT;
+        layer.opacity = 0.0;
     }
 
-    NSTimeInterval finishDelay = totalDuration + 0.02;
-    ELALog(@"playing explode: %ldx%ld tiles, %.2fs", (long)kELAColumns, (long)kELARows, finishDelay);
+    window.hidden = NO;
 
-    // 用 watchdog 和正常收尾共同收尾（来自 ShatterLock）
+    NSTimeInterval finishDelay = totalDuration + 0.02;
+    ELALog(@"playing explode: %ldx%ld tiles, %.2fs",
+           (long)kELAColumns, (long)kELARows, finishDelay);
+
     __block BOOL fired = NO;
     void (^done)(void) = ^{
         if (fired) return;
         fired = YES;
 
-        // 清理：拆掉所有图层，释放内存
         [stage.layer removeAllAnimations];
         for (CALayer *l in [stage.layer.sublayers copy]) {
             [l removeAllAnimations];
             l.contents = nil;
         }
         stage.layer.sublayers = @[];
+        [stage removeFromSuperview];
 
-        [self.overlayWindow setHidden:YES];
-        self.overlayWindow.rootViewController = nil;
+        UIWindow *w = self.overlayWindow;
         self.overlayWindow = nil;
+        if (w) {
+            w.hidden = YES;
+            w.rootViewController = nil;
+        }
 
-        malloc_zone_pressure_relief(NULL, 0);
+        ELARelieveMemory();
 
         self.playing = NO;
         if (completion) completion();
@@ -364,23 +398,24 @@ static UIImage *ELACaptureScreen(void) {
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), done);
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kELAWatchdog * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
                        if (!fired) ELALog(@"watchdog fired");
                        done();
                    });
+
+    return YES;
 }
 
 @end
 
 #pragma mark - Hook
 
-// 原实现保存
 static IMP gELOrigPerformSleep  = NULL;
 static IMP gELOrigPlayLockSound = NULL;
 static IMP gELOrigIdleExpire    = NULL;
 
-// 状态
 static BOOL     gELLockSoundDone = NO;
 static uint64_t gELCounter       = 0;
 
@@ -409,30 +444,28 @@ static void ELACallOrigIdleExpire(id self, SEL _cmd, id timer) {
     if (fn) fn(self, _cmd, timer);
 }
 
-#pragma mark - 入口 1：电源键
+#pragma mark - 电源键入口
 
 static void ELAHookPerformSleep(id self, SEL _cmd) {
     ELAAnimator *animator = [ELAAnimator shared];
 
-    // 已经在播 → 直接放行原实现
     if (animator.playing) {
         ELALog(@"performSleep: already playing, pass through");
         ELACallOrigPerformSleep(self, _cmd);
         return;
     }
 
-    // 关闭特效 → 直接放行
     if (!ELAIsEnabled()) {
         ELACallOrigPerformSleep(self, _cmd);
         return;
     }
 
-    // 1) 提前播锁屏音（听觉零延迟）
-    if (gELOrigPlayLockSound && [self respondsToSelector:@selector(_playLockSound)]) {
+    // 提前播锁屏音
+    SEL lockSel = NSSelectorFromString(@"_playLockSound");
+    if (gELOrigPlayLockSound && [self respondsToSelector:lockSel] && !gELLockSoundDone) {
         @try {
-            ELACallOrigPlayLockSound(self, @selector(_playLockSound));
+            ELACallOrigPlayLockSound(self, lockSel);
             gELLockSoundDone = YES;
-            // 1.2 秒后复位标志，防止状态残留导致下次静音
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                                gELLockSoundDone = NO;
@@ -442,40 +475,41 @@ static void ELAHookPerformSleep(id self, SEL _cmd) {
         }
     }
 
-    // 2) 给自己 12ms，然后接管
     uint64_t token = ++gELCounter;
-    ELALog(@"performSleep intercepted, token=%llu, delay=12ms", token);
+    ELALog(@"performSleep intercepted, token=%llu", token);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kELAStartDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (token != gELCounter) {
-            ELALog(@"performSleep: token invalidated (%llu vs %llu)", token, gELCounter);
+            ELALog(@"performSleep: token invalidated");
             return;
         }
-        [animator playWithCompletion:^{
-            // 3) 动画播完，才把「关屏」放给系统
+
+        BOOL started = [animator playWithCompletion:^{
             if (token == gELCounter) {
                 ELALog(@"performSleep: animation done, calling original sleep");
                 ELACallOrigPerformSleep(self, _cmd);
             }
         }];
+
+        if (!started) {
+            ELALog(@"performSleep: animation not started, call original");
+            ELACallOrigPerformSleep(self, _cmd);
+        }
     });
 
-    // 注意：这里【故意不调】原 _performSleep，屏幕保持点亮
+    // 故意不立即调原 _performSleep，让屏幕保持点亮
 }
-
-#pragma mark - 声音防重复
 
 static void ELAHookPlayLockSound(id self, SEL _cmd) {
     if (gELLockSoundDone) {
-        // 上面已经提前播过，系统再调就吞掉
-        ELALog(@"playLockSound: already played, suppressed");
+        ELALog(@"playLockSound suppressed");
         return;
     }
     ELACallOrigPlayLockSound(self, _cmd);
 }
 
-#pragma mark - 入口 2：自动锁屏
+#pragma mark - 自动锁屏入口
 
 static void ELAHookIdleExpire(id self, SEL _cmd, id timer) {
     ELAAnimator *animator = [ELAAnimator shared];
@@ -505,12 +539,18 @@ static void ELAHookIdleExpire(id self, SEL _cmd, id timer) {
             ELALog(@"idleExpire: token invalidated");
             return;
         }
-        [animator playWithCompletion:^{
+
+        BOOL started = [animator playWithCompletion:^{
             if (token == gELCounter) {
                 ELALog(@"idleExpire: animation done, calling original expire");
                 ELACallOrigIdleExpire(self, _cmd, timer);
             }
         }];
+
+        if (!started) {
+            ELALog(@"idleExpire: animation not started, call original");
+            ELACallOrigIdleExpire(self, _cmd, timer);
+        }
     });
 }
 
@@ -531,19 +571,25 @@ static void ELAInstallHook(Class cls, NSString *selectorName, IMP replacement, I
     ELALog(@"hooked -[%@ %@] orig=%p", NSStringFromClass(cls), selectorName, original);
 }
 
+static void ELAPreviewCallback(CFNotificationCenterRef center, void *observer,
+                               CFStringRef name, const void *object,
+                               CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[ELAAnimator shared] playWithCompletion:^{ }];
+    });
+}
+
 static void ELAInstallHooks(void) {
     ELALog(@"========== installing hooks ==========");
 
-    // 入口 1：电源键关屏
     Class swb = objc_getClass("SBSleepWakeHardwareButtonInteraction");
     if (swb) {
-        ELAInstallHook(swb, @"_performSleep",    (IMP)ELAHookPerformSleep,  &gELOrigPerformSleep);
-        ELAInstallHook(swb, @"_playLockSound",   (IMP)ELAHookPlayLockSound, &gELOrigPlayLockSound);
+        ELAInstallHook(swb, @"_performSleep",  (IMP)ELAHookPerformSleep,  &gELOrigPerformSleep);
+        ELAInstallHook(swb, @"_playLockSound", (IMP)ELAHookPlayLockSound, &gELOrigPlayLockSound);
     } else {
         ELALog(@"SBSleepWakeHardwareButtonInteraction not found");
     }
 
-    // 入口 2：自动锁屏
     Class idle = objc_getClass("SBIdleTimerPolicyAggregator");
     if (idle) {
         ELAInstallHook(idle, @"idleTimerDidExpire:", (IMP)ELAHookIdleExpire, &gELOrigIdleExpire);
@@ -565,10 +611,11 @@ static void ELAInitialize(void) {
             ELAInstallHooks();
         });
 
-        // 预览通道，方便调试：notifyutil -p com.yourname.explodelockanimation/preview
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-            NULL, NULL,
-            CFSTR("com.yourname.explodelockanimation/preview"), NULL,
+            NULL,
+            (CFNotificationCallback)ELAPreviewCallback,
+            CFSTR("com.yourname.explodelockanimation/preview"),
+            NULL,
             CFNotificationSuspensionBehaviorDeliverImmediately);
     }
 }
