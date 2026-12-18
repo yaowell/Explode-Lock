@@ -300,7 +300,7 @@ static UIImage *ELACaptureScreen(void) {
             fade.toValue   = @0.0;
             fade.beginTime = duration * 0.35;
             fade.duration  = duration * 0.65;
-            fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInOut];
+            fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
 
             CAAnimationGroup *group = [CAAnimationGroup animation];
             group.animations = @[ move, rotate, scaleAnim, fade ];
