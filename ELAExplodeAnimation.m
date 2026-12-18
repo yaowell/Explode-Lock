@@ -2,6 +2,9 @@
 //  ELAExplodeAnimation.m
 //  ExplodeLockAnimation
 //
+//  架构：拦截 _performSleep（电源键）和 idleTimerDidExpire:（自动锁屏），
+//  不调原实现 → 屏幕保持全亮 → 在亮屏上播动画 → 动画结束才调原实现真正关屏。
+//
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -13,24 +16,20 @@
 
 #pragma mark - 可调参数
 
-// 瓦片数量：7x14 = 98 块（原 9x19 = 171 块），layer 创建更快
-static const NSInteger kELAColumns = 7;
-static const NSInteger kELARows    = 14;
+static const NSInteger kELAColumns = 9;
+static const NSInteger kELARows    = 19;
 
-// 动画时长（秒）
 static const NSTimeInterval kELABaseDuration   = 0.55;
 static const NSTimeInterval kELADurationJitter = 0.08;
 
-// 背光时长下限（秒）
-// 0.42 比原始 0.35 多 70ms（用户感知延迟），动画时长 0.55 秒，用户可见 0.42 秒
-static const double kELABacklightFloor = 0.42;
-
-// 炸开的飞行距离（点）
 static const CGFloat kELAInnerTravel = 90.0;
 static const CGFloat kELAOuterTravel = 340.0;
 
-// 覆盖层 window tag
 static const NSInteger kELAOverlayTag = 0xE1A0;
+
+// 关键参数（来自 ShatterLock）
+static const NSTimeInterval kELAStartDelay = 0.012;  // 12ms：给系统按钮处理这一拍收尾
+static const NSTimeInterval kELAWatchdog   = 3.0;    // 卡死保护
 
 #pragma mark - 日志
 
@@ -86,7 +85,6 @@ static UIImage *ELACaptureScreen(void) {
     }];
 
     CGRect bounds = [UIScreen mainScreen].bounds;
-    // 1.5x 分辨率：视觉上够清晰，截图比 2x 快 ~40%
     UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 1.5);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) { UIGraphicsEndImageContext(); return nil; }
@@ -121,8 +119,6 @@ static UIImage *ELACaptureScreen(void) {
 @interface ELAAnimator : NSObject
 @property (atomic, assign) BOOL playing;
 @property (nonatomic, strong) UIWindow *overlayWindow;
-@property (nonatomic, copy) void (^pendingAction)(void);
-@property (atomic, assign) CFAbsoluteTime suppressUntil;
 + (instancetype)shared;
 - (BOOL)playWithCompletion:(void (^)(void))completion;
 @end
@@ -152,9 +148,10 @@ static UIImage *ELACaptureScreen(void) {
         window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     }
     window.frame = [UIScreen mainScreen].bounds;
-    window.windowLevel = 1000000.0;
+    window.windowLevel = 10000000.0;   // 与 ShatterLock 一致
     window.tag = kELAOverlayTag;
     window.backgroundColor = [UIColor blackColor];
+    window.opaque = YES;
     window.userInteractionEnabled = NO;
     window.hidden = NO;
 
@@ -168,49 +165,38 @@ static UIImage *ELACaptureScreen(void) {
     return window;
 }
 
-- (BOOL)canPlay {
-    @synchronized (self) {
-        if (self.playing) return NO;
-        if (CFAbsoluteTimeGetCurrent() < self.suppressUntil) return NO;
-        return YES;
-    }
-}
-
-- (void)enqueuePendingAction:(void (^)(void))action {
-    @synchronized (self) {
-        if (!self.pendingAction && action) {
-            self.pendingAction = action;
-        }
-    }
-}
-
 - (BOOL)playWithCompletion:(void (^)(void))completion {
     @synchronized (self) {
-        if (self.playing) return NO;
+        if (self.playing) {
+            if (completion) completion();
+            return NO;
+        }
         self.playing = YES;
     }
     if (![NSThread isMainThread]) {
-        ELALog(@"play called off main thread — dispatch to main");
         dispatch_async(dispatch_get_main_queue(), ^{
             [self playInternalWithCompletion:completion];
         });
         return YES;
     }
-    return [self playInternalWithCompletion:completion];
+    [self playInternalWithCompletion:completion];
+    return YES;
 }
 
-- (BOOL)playInternalWithCompletion:(void (^)(void))completion {
-    self.suppressUntil = CFAbsoluteTimeGetCurrent() + 3.0;
+- (void)playInternalWithCompletion:(void (^)(void))completion {
+    // 播放前后各还一次内存（来自 ShatterLock）
+    malloc_zone_pressure_relief(NULL, 0);
 
     UIImage *snapshot = ELACaptureScreen();
     if (!snapshot || !snapshot.CGImage) {
         ELALog(@"snapshot failed, fallback");
         self.playing = NO;
-        return NO;
+        if (completion) completion();
+        return;
     }
 
     UIWindow *window = [self makeOverlayWindow];
-    if (!window) { self.playing = NO; return NO; }
+    if (!window) { self.playing = NO; if (completion) completion(); return; }
     self.overlayWindow = window;
 
     UIView *root = window.rootViewController.view;
@@ -230,7 +216,19 @@ static UIImage *ELACaptureScreen(void) {
     const CGPoint center = CGPointMake(W * 0.5, H * 0.5);
     const CGFloat maxDist = hypot(W * 0.5, H * 0.5);
 
+    CFTimeInterval t0 = CACurrentMediaTime();
     __block NSTimeInterval totalDuration = kELABaseDuration;
+
+    // 关键：一次 CATransaction 提交所有图层（来自 ShatterLock）
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    NSMutableArray<CALayer *> *layers = [NSMutableArray array];
+    NSMutableArray<NSValue *> *starts  = [NSMutableArray array];
+    NSMutableArray<NSValue *> *ends    = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *angles = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *shrinks = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *durations = [NSMutableArray array];
 
     for (NSInteger row = 0; row < kELARows; row++) {
         for (NSInteger col = 0; col < kELAColumns; col++) {
@@ -246,6 +244,7 @@ static UIImage *ELACaptureScreen(void) {
             layer.contents = (__bridge id)tile;
             layer.contentsScale = scale;
             layer.contentsGravity = kCAGravityResize;
+            layer.magnificationFilter = scale >= 2 ? kCAFilterLinear : kCAFilterNearest;
             layer.masksToBounds = YES;
             layer.allowsEdgeAntialiasing = YES;
             [stage.layer addSublayer:layer];
@@ -273,284 +272,285 @@ static UIImage *ELACaptureScreen(void) {
             CGPoint to = CGPointMake(pos.x + ux * travel + jitterX,
                                      pos.y + uy * travel + jitterY);
 
-            NSTimeInterval duration = kELABaseDuration
-                                    + (CGFloat)arc4random_uniform(1000) / 1000.0 * kELADurationJitter;
-            if (duration > totalDuration) totalDuration = duration;
-
-            CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"];
-            move.fromValue = [NSValue valueWithCGPoint:pos];
-            move.toValue   = [NSValue valueWithCGPoint:to];
-            move.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.18 :0.62 :0.28 :1.0];
+            NSTimeInterval dur = kELABaseDuration
+                               + (CGFloat)arc4random_uniform(1000) / 1000.0 * kELADurationJitter;
+            if (dur > totalDuration) totalDuration = dur;
 
             CGFloat angle = ((CGFloat)arc4random_uniform(1000) / 1000.0 - 0.5) * 0.9;
-            CABasicAnimation *rotate = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
-            rotate.fromValue = @0.0;
-            rotate.toValue   = @(angle);
-
             CGFloat shrink = 0.72 + (CGFloat)arc4random_uniform(1000) / 1000.0 * 0.28;
-            CABasicAnimation *scaleAnim = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
-            scaleAnim.fromValue = @1.0;
-            scaleAnim.toValue   = @(shrink);
 
-            // 关键修改：fade 更早开始、时长更长、用 ease-in-out 让视觉更慢更自然
-            // 原来：beginTime=55%, duration=45%, timing=linear（中间骤降）
-            // 现在：beginTime=35%, duration=65%, timing=ease-in-out（缓入缓出）
-            CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-            fade.fromValue = @1.0;
-            fade.toValue   = @0.0;
-            fade.beginTime = duration * 0.35;
-            fade.duration  = duration * 0.65;
-            fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-
-            CAAnimationGroup *group = [CAAnimationGroup animation];
-            group.animations = @[ move, rotate, scaleAnim, fade ];
-            group.duration = duration;
-            group.fillMode = kCAFillModeBoth;
-            group.removedOnCompletion = NO;
-            [layer addAnimation:group forKey:@"explode"];
-
-            layer.position = to;
-            layer.transform = CATransform3DConcat(
-                CATransform3DMakeRotation(angle, 0, 0, 1),
-                CATransform3DMakeScale(shrink, shrink, 1)
-            );
+            [layers addObject:layer];
+            [starts addObject:[NSValue valueWithCGPoint:pos]];
+            [ends addObject:[NSValue valueWithCGPoint:to]];
+            [angles addObject:@(angle)];
+            [shrinks addObject:@(shrink)];
+            [durations addObject:@(dur)];
         }
     }
+    [CATransaction commit];
 
-    UIView *fadeView = [[UIView alloc] initWithFrame:bounds];
-    fadeView.backgroundColor = [UIColor blackColor];
-    fadeView.alpha = 0.0;
-    fadeView.userInteractionEnabled = NO;
-    [stage addSubview:fadeView];
-    [UIView animateWithDuration:0.16
-                          delay:MAX(0.0, totalDuration - 0.14)
-                        options:UIViewAnimationOptionCurveEaseIn
-                     animations:^{ fadeView.alpha = 1.0; }
-                     completion:nil];
+    // 统一 beginTime，所有瓦片同步起飞（来自 ShatterLock）
+    for (NSUInteger i = 0; i < layers.count; i++) {
+        CALayer *layer = layers[i];
+        CGPoint pos = [starts[i] CGPointValue];
+        CGPoint to  = [ends[i] CGPointValue];
+        CGFloat angle = [angles[i] doubleValue];
+        CGFloat shrink = [shrinks[i] doubleValue];
+        NSTimeInterval dur = [durations[i] doubleValue];
 
-    NSTimeInterval finishDelay = totalDuration + 0.06;
+        CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"];
+        move.fromValue = [NSValue valueWithCGPoint:pos];
+        move.toValue   = [NSValue valueWithCGPoint:to];
+        move.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.18 :0.62 :0.28 :1.0];
+
+        CABasicAnimation *rot = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        rot.fromValue = @0.0;
+        rot.toValue = @(angle);
+
+        CABasicAnimation *scaleAnim = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+        scaleAnim.fromValue = @1.0;
+        scaleAnim.toValue = @(shrink);
+
+        CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+        fade.values = @[@1.0, @1.0, @0.0];
+        fade.keyTimes = @[@0.0, @0.55, @1.0];
+        fade.timingFunctions = @[
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear],
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]
+        ];
+
+        CAAnimationGroup *group = [CAAnimationGroup animation];
+        group.animations = @[ move, rot, scaleAnim, fade ];
+        group.duration = dur;
+        group.beginTime = t0;                       // 统一时间原点
+        group.fillMode = kCAFillModeBackwards;      // 起始态先占位
+        group.removedOnCompletion = NO;
+        group.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+        [layer addAnimation:group forKey:@"explode"];
+
+        layer.position = to;
+        layer.transform = CATransform3DConcat(
+            CATransform3DMakeRotation(angle, 0, 0, 1),
+            CATransform3DMakeScale(shrink, shrink, 1)
+        );
+    }
+
+    NSTimeInterval finishDelay = totalDuration + 0.02;
     ELALog(@"playing explode: %ldx%ld tiles, %.2fs", (long)kELAColumns, (long)kELARows, finishDelay);
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    // 用 watchdog 和正常收尾共同收尾（来自 ShatterLock）
+    __block BOOL fired = NO;
+    void (^done)(void) = ^{
+        if (fired) return;
+        fired = YES;
+
+        // 清理：拆掉所有图层，释放内存
+        [stage.layer removeAllAnimations];
+        for (CALayer *l in [stage.layer.sublayers copy]) {
+            [l removeAllAnimations];
+            l.contents = nil;
+        }
+        stage.layer.sublayers = @[];
+
         [self.overlayWindow setHidden:YES];
+        self.overlayWindow.rootViewController = nil;
         self.overlayWindow = nil;
+
+        malloc_zone_pressure_relief(NULL, 0);
+
         self.playing = NO;
         if (completion) completion();
-        void (^pending)(void) = nil;
-        @synchronized (self) {
-            pending = self.pendingAction;
-            self.pendingAction = nil;
-        }
-        if (pending) pending();
-    });
+    };
 
-    return YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), done);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kELAWatchdog * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       if (!fired) ELALog(@"watchdog fired");
+                       done();
+                   });
 }
 
 @end
 
 #pragma mark - Hook
 
-static IMP gELOriginalAnimateBacklight4 = NULL;
-static IMP gELOriginalAnimateBacklight5 = NULL;
-static IMP gELOriginalSetBacklightLevel = NULL;
-static IMP gELOriginalLockUI = NULL;
-static IMP gELOriginalBacklightFadeDuration = NULL;
+// 原实现保存
+static IMP gELOrigPerformSleep  = NULL;
+static IMP gELOrigPlayLockSound = NULL;
+static IMP gELOrigIdleExpire    = NULL;
 
-static BOOL ELAShouldTakeOver(void) {
-    return [[ELAAnimator shared] canPlay];
+// 状态
+static BOOL     gELLockSoundDone = NO;
+static uint64_t gELCounter       = 0;
+
+static BOOL ELAIsEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"fxEnabled"];
+    return v ? [v boolValue] : YES;
 }
 
-static BOOL ELAIsLockScreenActive(void) {
-    Class managerClass = objc_getClass("SBLockScreenManager");
-    if (!managerClass) return NO;
-    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
-    id manager = nil;
-    if ([managerClass respondsToSelector:sharedSel]) {
-        manager = ((id (*)(id, SEL))objc_msgSend)(managerClass, sharedSel);
-    }
-    if (!manager) return NO;
-    SEL activeSel = NSSelectorFromString(@"isLockScreenActive");
-    if ([manager respondsToSelector:activeSel]) {
-        return ((BOOL (*)(id, SEL))objc_msgSend)(manager, activeSel);
-    }
-    return NO;
+static BOOL ELASkipLowPower(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"fxSkipLPM"];
+    return v ? [v boolValue] : YES;
 }
 
-#pragma mark 主入口：backlightFadeDuration
+static void ELACallOrigPerformSleep(id self, SEL _cmd) {
+    void (*fn)(id, SEL) = (void (*)(id, SEL))gELOrigPerformSleep;
+    if (fn) fn(self, _cmd);
+}
 
-static double ELAHookBacklightFadeDuration(id self, SEL _cmd) {
-    double (*orig)(id, SEL) = (double (*)(id, SEL))gELOriginalBacklightFadeDuration;
-    double original = orig ? orig(self, _cmd) : 0.35;
+static void ELACallOrigPlayLockSound(id self, SEL _cmd) {
+    void (*fn)(id, SEL) = (void (*)(id, SEL))gELOrigPlayLockSound;
+    if (fn) fn(self, _cmd);
+}
 
+static void ELACallOrigIdleExpire(id self, SEL _cmd, id timer) {
+    void (*fn)(id, SEL, id) = (void (*)(id, SEL, id))gELOrigIdleExpire;
+    if (fn) fn(self, _cmd, timer);
+}
+
+#pragma mark - 入口 1：电源键
+
+static void ELAHookPerformSleep(id self, SEL _cmd) {
+    ELAAnimator *animator = [ELAAnimator shared];
+
+    // 已经在播 → 直接放行原实现
+    if (animator.playing) {
+        ELALog(@"performSleep: already playing, pass through");
+        ELACallOrigPerformSleep(self, _cmd);
+        return;
+    }
+
+    // 关闭特效 → 直接放行
+    if (!ELAIsEnabled()) {
+        ELACallOrigPerformSleep(self, _cmd);
+        return;
+    }
+
+    // 1) 提前播锁屏音（听觉零延迟）
+    if (gELOrigPlayLockSound && [self respondsToSelector:@selector(_playLockSound)]) {
+        @try {
+            ELACallOrigPlayLockSound(self, @selector(_playLockSound));
+            gELLockSoundDone = YES;
+            // 1.2 秒后复位标志，防止状态残留导致下次静音
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               gELLockSoundDone = NO;
+                           });
+        } @catch (NSException *e) {
+            ELALog(@"lock sound failed: %@", e);
+        }
+    }
+
+    // 2) 给自己 12ms，然后接管
+    uint64_t token = ++gELCounter;
+    ELALog(@"performSleep intercepted, token=%llu, delay=12ms", token);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kELAStartDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (token != gELCounter) {
+            ELALog(@"performSleep: token invalidated (%llu vs %llu)", token, gELCounter);
+            return;
+        }
+        [animator playWithCompletion:^{
+            // 3) 动画播完，才把「关屏」放给系统
+            if (token == gELCounter) {
+                ELALog(@"performSleep: animation done, calling original sleep");
+                ELACallOrigPerformSleep(self, _cmd);
+            }
+        }];
+    });
+
+    // 注意：这里【故意不调】原 _performSleep，屏幕保持点亮
+}
+
+#pragma mark - 声音防重复
+
+static void ELAHookPlayLockSound(id self, SEL _cmd) {
+    if (gELLockSoundDone) {
+        // 上面已经提前播过，系统再调就吞掉
+        ELALog(@"playLockSound: already played, suppressed");
+        return;
+    }
+    ELACallOrigPlayLockSound(self, _cmd);
+}
+
+#pragma mark - 入口 2：自动锁屏
+
+static void ELAHookIdleExpire(id self, SEL _cmd, id timer) {
     ELAAnimator *animator = [ELAAnimator shared];
 
     if (animator.playing) {
-        double result = MAX(original, kELABacklightFloor);
-        ELALog(@"backlightFadeDuration (playing): orig=%.3f -> %.3f", original, result);
-        return result;
+        ELACallOrigIdleExpire(self, _cmd, timer);
+        return;
     }
 
-    if (ELAShouldTakeOver()) {
-        BOOL took = [animator playWithCompletion:^{ }];
-        if (took) {
-            double result = MAX(original, kELABacklightFloor);
-            ELALog(@"backlightFadeDuration -> explode: orig=%.3f -> %.3f", original, result);
-            return result;
+    if (!ELAIsEnabled()) {
+        ELACallOrigIdleExpire(self, _cmd, timer);
+        return;
+    }
+
+    if (ELASkipLowPower() && [NSProcessInfo processInfo].isLowPowerModeEnabled) {
+        ELALog(@"idleExpire: low power mode, skip");
+        ELACallOrigIdleExpire(self, _cmd, timer);
+        return;
+    }
+
+    uint64_t token = ++gELCounter;
+    ELALog(@"idleExpire intercepted, token=%llu", token);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kELAStartDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (token != gELCounter) {
+            ELALog(@"idleExpire: token invalidated");
+            return;
         }
-    }
-    return original;
-}
-
-#pragma mark 兜底：SBBacklightController
-
-static void ELACallOriginalAnimate4(id self, SEL _cmd, float factor, double duration,
-                                    long long source, id completion) {
-    void (*fn)(id, SEL, float, double, long long, id) =
-        (void (*)(id, SEL, float, double, long long, id))gELOriginalAnimateBacklight4;
-    if (fn) fn(self, _cmd, factor, duration, source, completion);
-}
-
-static void ELACallOriginalAnimate5(id self, SEL _cmd, float factor, double duration,
-                                    long long source, BOOL silently, id completion) {
-    void (*fn)(id, SEL, float, double, long long, BOOL, id) =
-        (void (*)(id, SEL, float, double, long long, BOOL, id))gELOriginalAnimateBacklight5;
-    if (fn) fn(self, _cmd, factor, duration, source, silently, completion);
-}
-
-static void ELAHookAnimateBacklight4(id self, SEL _cmd, float factor, double duration,
-                                     long long source, id completion) {
-    ELAAnimator *animator = [ELAAnimator shared];
-
-    if (factor <= 0.001f && !animator.playing && ELAShouldTakeOver()) {
-        [animator playWithCompletion:^{ }];
-    }
-
-    ELACallOriginalAnimate4(self, _cmd, factor, duration, source, completion);
-}
-
-static void ELAHookAnimateBacklight5(id self, SEL _cmd, float factor, double duration,
-                                     long long source, BOOL silently, id completion) {
-    ELAAnimator *animator = [ELAAnimator shared];
-
-    if (factor <= 0.001f && !animator.playing && ELAShouldTakeOver()) {
-        [animator playWithCompletion:^{ }];
-    }
-
-    ELACallOriginalAnimate5(self, _cmd, factor, duration, source, silently, completion);
-}
-
-static void ELAHookSetBacklightLevel(id self, SEL _cmd, float level) {
-    ELAAnimator *animator = [ELAAnimator shared];
-
-    if (level <= 0.001f && !animator.playing && ELAShouldTakeOver()) {
-        [animator playWithCompletion:^{ }];
-    }
-
-    void (*fn)(id, SEL, float) = (void (*)(id, SEL, float))gELOriginalSetBacklightLevel;
-    if (fn) fn(self, _cmd, level);
-}
-
-static void ELAHookLockUI(id self, SEL _cmd, int source, id options) {
-    void (*orig)(id, SEL, int, id) = (void (*)(id, SEL, int, id))gELOriginalLockUI;
-    if (!ELAIsLockScreenActive() && ELAShouldTakeOver()) {
-        BOOL took = [[ELAAnimator shared] playWithCompletion:^{
-            if (orig) orig(self, _cmd, source, options);
+        [animator playWithCompletion:^{
+            if (token == gELCounter) {
+                ELALog(@"idleExpire: animation done, calling original expire");
+                ELACallOrigIdleExpire(self, _cmd, timer);
+            }
         }];
-        if (took) return;
-    }
-    if (orig) orig(self, _cmd, source, options);
+    });
 }
 
 #pragma mark - 安装
 
-static void ELADumpRelatedMethods(Class cls) {
+static void ELAInstallHook(Class cls, NSString *selectorName, IMP replacement, IMP *originalOut) {
     if (!cls) return;
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(cls, &count);
-    NSMutableArray<NSString *> *found = [NSMutableArray array];
-    for (unsigned int i = 0; i < count; i++) {
-        NSString *name = NSStringFromSelector(method_getName(methods[i]));
-        NSString *lower = name.lowercaseString;
-        if ([lower containsString:@"backlight"] ||
-            [lower containsString:@"animate"] ||
-            [lower containsString:@"duration"] ||
-            [lower containsString:@"fade"]) {
-            [found addObject:name];
-        }
-    }
-    free(methods);
-    ELALog(@"related methods on %@: [%@]", NSStringFromClass(cls),
-           [found componentsJoinedByString:@", "]);
-}
-
-static BOOL ELAInstallHook(Class cls, NSString *selectorName, IMP replacement, IMP *originalOut) {
-    if (!cls) return NO;
     SEL sel = NSSelectorFromString(selectorName);
-    Method method = class_getInstanceMethod(cls, sel);
-    if (!method) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
         ELALog(@"method not found: -[%@ %@]", NSStringFromClass(cls), selectorName);
-        return NO;
+        return;
     }
-    IMP original = method_getImplementation(method);
-    if (original == replacement) return NO;
+    IMP original = method_getImplementation(m);
+    if (original == replacement) return;
     if (originalOut) *originalOut = original;
-    method_setImplementation(method, replacement);
+    method_setImplementation(m, replacement);
     ELALog(@"hooked -[%@ %@] orig=%p", NSStringFromClass(cls), selectorName, original);
-    return YES;
 }
 
 static void ELAInstallHooks(void) {
     ELALog(@"========== installing hooks ==========");
 
-    Class wakeSettings = objc_getClass("SBFWakeAnimationSettings");
-    BOOL installedFade = NO;
-    if (wakeSettings) {
-        ELADumpRelatedMethods(wakeSettings);
-        installedFade = ELAInstallHook(wakeSettings,
-                                       @"backlightFadeDuration",
-                                       (IMP)ELAHookBacklightFadeDuration,
-                                       &gELOriginalBacklightFadeDuration);
+    // 入口 1：电源键关屏
+    Class swb = objc_getClass("SBSleepWakeHardwareButtonInteraction");
+    if (swb) {
+        ELAInstallHook(swb, @"_performSleep",    (IMP)ELAHookPerformSleep,  &gELOrigPerformSleep);
+        ELAInstallHook(swb, @"_playLockSound",   (IMP)ELAHookPlayLockSound, &gELOrigPlayLockSound);
     } else {
-        ELALog(@"SBFWakeAnimationSettings not found");
+        ELALog(@"SBSleepWakeHardwareButtonInteraction not found");
     }
 
-    Class backlight = objc_getClass("SBBacklightController");
-    BOOL installed4 = NO, installed5 = NO, installedLevel = NO;
-    if (backlight) {
-        ELADumpRelatedMethods(backlight);
-        installed4 = ELAInstallHook(backlight,
-                                    @"animateBacklightToFactor:duration:source:completion:",
-                                    (IMP)ELAHookAnimateBacklight4,
-                                    &gELOriginalAnimateBacklight4);
-        installed5 = ELAInstallHook(backlight,
-                                    @"animateBacklightToFactor:duration:source:silently:completion:",
-                                    (IMP)ELAHookAnimateBacklight5,
-                                    &gELOriginalAnimateBacklight5);
-        installedLevel = ELAInstallHook(backlight, @"_setBacklightLevel:",
-                                        (IMP)ELAHookSetBacklightLevel,
-                                        &gELOriginalSetBacklightLevel);
-        if (!installedLevel) {
-            installedLevel = ELAInstallHook(backlight, @"setBacklightLevel:",
-                                            (IMP)ELAHookSetBacklightLevel,
-                                            &gELOriginalSetBacklightLevel);
-        }
+    // 入口 2：自动锁屏
+    Class idle = objc_getClass("SBIdleTimerPolicyAggregator");
+    if (idle) {
+        ELAInstallHook(idle, @"idleTimerDidExpire:", (IMP)ELAHookIdleExpire, &gELOrigIdleExpire);
     } else {
-        ELALog(@"SBBacklightController not found");
+        ELALog(@"SBIdleTimerPolicyAggregator not found");
     }
 
-    Class lockScreen = objc_getClass("SBLockScreenManager");
-    BOOL installedLock = NO;
-    if (lockScreen) {
-        installedLock = ELAInstallHook(lockScreen,
-                                       @"lockUIFromSource:withOptions:",
-                                       (IMP)ELAHookLockUI,
-                                       &gELOriginalLockUI);
-    }
-
-    ELALog(@"install summary: fade=%d animate4=%d animate5=%d level=%d lock=%d",
-           installedFade, installed4, installed5, installedLevel, installedLock);
     ELALog(@"========== hooks installed on iOS %@ ==========",
            [[UIDevice currentDevice] systemVersion]);
 }
@@ -564,5 +564,11 @@ static void ELAInitialize(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             ELAInstallHooks();
         });
+
+        // 预览通道，方便调试：notifyutil -p com.yourname.explodelockanimation/preview
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+            NULL, NULL,
+            CFSTR("com.yourname.explodelockanimation/preview"), NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
     }
 }
