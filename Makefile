@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = ExplodeLockAnimation
 ExplodeLockAnimation_FILES = ELAExplodeAnimation.m
-ExplodeLockAnimation_CFLAGS = -fobjc-arc
+ExplodeLockAnimation_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-nullability-completeness
 ExplodeLockAnimation_FRAMEWORKS = UIKit QuartzCore
 
 include $(THEOS_MAKE_PATH)/tweak.mk
