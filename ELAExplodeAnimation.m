@@ -16,7 +16,7 @@
 static const NSInteger kELAColumns = 9;
 static const NSInteger kELARows    = 19;
 
-// 动画时长（秒）—— 0.5 → 0.8 让爆炸更慢更明显
+// 动画时长（秒）
 static const NSTimeInterval kELABaseDuration   = 0.8;
 static const NSTimeInterval kELADurationJitter = 0.15;
 
@@ -59,7 +59,7 @@ static void ELALog(NSString *fmt, ...) {
     }
 }
 
-#pragma mark - 快照（已优化速度）
+#pragma mark - 快照
 
 static UIImage *ELACaptureScreen(void) {
     UIApplication *app = [UIApplication sharedApplication];
@@ -89,7 +89,7 @@ static UIImage *ELACaptureScreen(void) {
     CGRect bounds = [UIScreen mainScreen].bounds;
 #pragma clang diagnostic pop
 
-    // 速度优化：1.5x 而不是 2x，数据量减少 ~44%
+    // 1.5x 分辨率：视觉上足够清晰，截图速度比 2x 快约 40%
     UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 1.5);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) { UIGraphicsEndImageContext(); return nil; }
@@ -97,8 +97,8 @@ static UIImage *ELACaptureScreen(void) {
     CGContextSetFillColorWithColor(ctx, [UIColor blackColor].CGColor);
     CGContextFillRect(ctx, bounds);
 
-    // 速度优化：只有最上层 window 用 drawViewHierarchy（保证壁纸/复杂效果），
-    // 其他 window（状态栏、次要层）用 renderInContext（快 5-10 倍）
+    // 只有最上层 window 走 drawViewHierarchy（保证壁纸清晰）
+    // 其余 window 用 renderInContext（快 5-10 倍）
     UIWindow *mainWindow = windows.lastObject;
 
     for (UIWindow *w in windows) {
@@ -118,7 +118,6 @@ static UIImage *ELACaptureScreen(void) {
                 @catch (NSException *e) { ELALog(@"capture: renderInContext exception: %@", e); }
             }
         } else {
-            // 非主窗口走快速路径
             @try { [w.layer renderInContext:ctx]; }
             @catch (NSException *e) { }
         }
@@ -128,42 +127,6 @@ static UIImage *ELACaptureScreen(void) {
     UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return image;
-}
-
-#pragma mark - 预创建 overlay window
-
-static UIWindow *gELAOverlayWindow = nil;
-
-static UIWindow *ELAEnsureOverlayWindow(void) {
-    if (gELAOverlayWindow) return gELAOverlayWindow;
-
-    UIWindow *window = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            if (scene.activationState == UISceneActivationStateBackground) continue;
-            window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
-            break;
-        }
-    }
-    if (!window) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-#pragma clang diagnostic pop
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    window.frame = [UIScreen mainScreen].bounds;
-#pragma clang diagnostic pop
-    window.windowLevel = 1000000.0;
-    window.tag = kELAOverlayTag;
-    window.backgroundColor = [UIColor blackColor];
-    window.userInteractionEnabled = NO;
-    window.hidden = YES; // 预创建时保持隐藏
-
-    gELAOverlayWindow = window;
-    return window;
 }
 
 #pragma mark - 动画器
@@ -194,16 +157,40 @@ static UIWindow *ELAEnsureOverlayWindow(void) {
     return kELABaseDuration + kELADurationJitter + 0.06;
 }
 
+// 关键修复：恢复为每次新建 window，不要预创建复用。
+// 预创建的 hidden window 在息屏流程中无法通过 makeKeyAndVisible 显示，
+// 导致动画挂到亮屏时才播放。
 - (UIWindow *)makeOverlayWindow {
-    // 复用预创建的 window，只重置 rootViewController（比每次新建快 10-30ms）
-    UIWindow *window = ELAEnsureOverlayWindow();
+    UIWindow *window = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            if (scene.activationState == UISceneActivationStateBackground) continue;
+            window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+            break;
+        }
+    }
+    if (!window) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+#pragma clang diagnostic pop
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    window.frame = [UIScreen mainScreen].bounds;
+#pragma clang diagnostic pop
+    window.windowLevel = 1000000.0;
+    window.tag = kELAOverlayTag;
+    window.backgroundColor = [UIColor blackColor];
+    window.userInteractionEnabled = NO;
+    window.hidden = NO;
 
     UIViewController *vc = [[UIViewController alloc] init];
     vc.view.backgroundColor = [UIColor blackColor];
     vc.view.userInteractionEnabled = NO;
     window.rootViewController = vc;
 
-    window.hidden = NO;
     [window makeKeyAndVisible];
 
     return window;
@@ -240,19 +227,18 @@ static UIWindow *ELAEnsureOverlayWindow(void) {
     return [self playInternalWithCompletion:completion];
 }
 
-// 彻底清理 overlay 并归还 key window
+// 彻底清理 overlay：释放 rootViewController 及其所有 tile layer
 - (void)cleanupAndFinish:(void (^)(void))completion {
     UIWindow *w = self.overlayWindow;
     self.overlayWindow = nil;
 
     if (w) {
-        // 关键：清空 rootViewController 会释放 stage + 所有 171 个 tile layer，
-        // 避免亮屏时系统短暂重绘残留粒子
+        // 清空 rootViewController，会一起释放 stage、171 个 tile layer
+        // 以及所有 CAAnimation，避免亮屏时系统重绘残留粒子
         w.rootViewController = nil;
         w.hidden = YES;
 
-        // 如果 overlay 还是 key window，归还给其他可见窗口
-        // （避免亮屏时系统恢复 key window 时的视觉过渡）
+        // 归还 key window
         if (w.isKeyWindow) {
             UIApplication *app = [UIApplication sharedApplication];
 #pragma clang diagnostic push
@@ -410,7 +396,6 @@ static UIWindow *ELAEnsureOverlayWindow(void) {
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(finishDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        // 再等 0.05s 让背光归零，避免 overlay 消失后露出还亮着的屏幕
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [self cleanupAndFinish:completion];
@@ -641,13 +626,7 @@ static void ELAInitialize(void) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             ELAInstallHooks();
-
-            // 预创建 overlay window，省下每次息屏 10-30ms 的创建成本
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                ELAEnsureOverlayWindow();
-                ELALog(@"overlay window pre-created");
-            });
+            // 不再预创建 overlay window
         });
     }
 }
