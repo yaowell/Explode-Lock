@@ -8,26 +8,38 @@ on:
 jobs:
   build:
     runs-on: macos-latest
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install build tools
         run: |
-          brew install ldid dpkg
+          brew install ldid dpkg xz
 
       - name: Setup Theos
         run: |
-          git clone --recursive https://github.com/theos/theos.git $HOME/theos
-          mkdir -p $HOME/theos/sdks
-          curl -LO https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz
-          tar -xf iPhoneOS16.5.sdk.tar.xz -C $HOME/theos/sdks/
+          set -e
+          THEOS="$HOME/theos"
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
+
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+
+          # theos/sdks 仓库包含所有可用 SDK；只复制我们需要的 16.5
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          cp -R /tmp/sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+
+          ls -la "$THEOS/sdks/"
+          ls -la "$THEOS/sdks/iPhoneOS16.5.sdk/" | head
 
       - name: Build deb
+        env:
+          THEOS_PACKAGE_SCHEME: rootless
         run: |
-          export THEOS=$HOME/theos
-          export PATH=$THEOS/bin:$PATH
-          export THEOS_PACKAGE_SCHEME=rootless
+          set -e
+          make clean || true
           make package FINALPACKAGE=1
 
       - name: Upload artifact
@@ -35,3 +47,4 @@ jobs:
         with:
           name: ExplodeLockAnimation-deb
           path: packages/*.deb
+          if-no-files-found: error
